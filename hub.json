@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "pipelineMode": "Native",
+  "runsOn": "self-hosted",
+  "registry": {
+    "type": "ghcr",
+    "address": "ghcr.io/RaamPrashathT"
+  },
+  "clusters": [
+    {
+      "name": "demo"
+    }
+  ]
+}
