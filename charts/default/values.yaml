@@ -1,0 +1,21 @@
+# managed-by: deployment-platform v3 sha256=f572199a06dd495c
+# The Platform fills these in at deploy time from the Hub's files (see hub-runner deploy).
+image:
+  repository: ""
+  tag: ""
+port: 80
+replicaCount: 1
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 100m
+    memory: 128Mi
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  path: /
+# Runtime settings: written to /config.js by the container when it starts. Never secrets.
+config: {}

@@ -1,0 +1,5 @@
+# managed-by: deployment-platform v3 sha256=497c8626de234de9
+apiVersion: v2
+name: default-app
+description: The Hub's fallback chart for Apps that have no chart of their own
+version: 0.1.0

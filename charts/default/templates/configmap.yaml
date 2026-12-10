@@ -1,0 +1,9 @@
+# managed-by: deployment-platform v3 sha256=b67d80aa58a2dd5e
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+data:
+  {{- range $key, $value := .Values.config }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}

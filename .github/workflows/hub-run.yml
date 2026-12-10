@@ -1,0 +1,174 @@
+# managed-by: deployment-platform v3 sha256=f4e178630cf18c72
+# pipeline-mode: Native
+# Do not edit by hand: the Platform offers upgrades as pull requests.
+name: Hub Run
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: What to run (JSON written by the Platform)
+        required: true
+permissions:
+  contents: read
+  packages: write
+  # AWS roles (the ECR registry, EKS Environments) are assumed through GitHub's OIDC.
+  id-token: write
+jobs:
+  plan:
+    name: Plan
+    runs-on: self-hosted
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }}
+      has-builds: ${{ steps.plan.outputs.has-builds }}
+      deploys: ${{ steps.plan.outputs.deploys }}
+      has-deploys: ${{ steps.plan.outputs.has-deploys }}
+      uninstalls: ${{ steps.plan.outputs.uninstalls }}
+      has-uninstalls: ${{ steps.plan.outputs.has-uninstalls }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: plan
+        env:
+          REQUEST: ${{ inputs.request }}
+        run: |
+          PLAN="$(node .hub/hub-runner.mjs plan --hub . --request "$REQUEST")"
+          echo "has-builds=$(echo "$PLAN" | jq -c .hasBuilds)" >> "$GITHUB_OUTPUT"
+          echo "builds=$(echo "$PLAN" | jq -c .builds)" >> "$GITHUB_OUTPUT"
+          echo "deploys=$(echo "$PLAN" | jq -c .deploys)" >> "$GITHUB_OUTPUT"
+          echo "has-deploys=$(echo "$PLAN" | jq -c .hasDeploys)" >> "$GITHUB_OUTPUT"
+          echo "uninstalls=$(echo "$PLAN" | jq -c .uninstalls)" >> "$GITHUB_OUTPUT"
+          echo "has-uninstalls=$(echo "$PLAN" | jq -c .hasUninstalls)" >> "$GITHUB_OUTPUT"
+
+  image-build:
+    needs: plan
+    # A Promotion builds nothing.
+    if: ${{ needs.plan.outputs.has-builds == 'true' }}
+    name: Image build (${{ matrix.app }} @ ${{ matrix.commit }})
+    runs-on: self-hosted
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.builds) }}
+    env:
+      APP: ${{ matrix.app }}
+      COMMIT: ${{ matrix.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/create-github-app-token@v1
+        id: hub-reader
+        with:
+          app-id: ${{ vars.HUB_READER_APP_ID }}
+          private-key: ${{ secrets.HUB_READER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Fetch App
+        if: ${{ !matrix.exists }}
+        env:
+          HUB_READER_TOKEN: ${{ steps.hub-reader.outputs.token }}
+        run: node .hub/hub-runner.mjs fetch --hub . --app "$APP" --commit "$COMMIT"
+      - name: Image build
+        if: ${{ !matrix.exists }}
+        run: node .hub/hub-runner.mjs image-build --hub . --app "$APP" --commit "$COMMIT"
+      - name: Push image
+        if: ${{ !matrix.exists }}
+        run: node .hub/hub-runner.mjs push --hub . --app "$APP" --commit "$COMMIT"
+
+  deploy:
+    needs: [plan, image-build]
+    # Runs even when another App's Image build failed; the runner refuses to deploy an image that is missing.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.has-deploys == 'true' }}
+    name: Deploy (${{ matrix.app }} @ ${{ matrix.commit }} to ${{ matrix.environment }})
+    runs-on: self-hosted
+    environment: ${{ matrix.environment }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.deploys) }}
+    env:
+      APP: ${{ matrix.app }}
+      COMMIT: ${{ matrix.commit }}
+      ENVIRONMENT: ${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/create-github-app-token@v1
+        id: hub-reader
+        if: ${{ matrix.ownChart }}
+        with:
+          app-id: ${{ vars.HUB_READER_APP_ID }}
+          private-key: ${{ secrets.HUB_READER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: azure/setup-helm@v4
+      - name: Fetch App
+        if: ${{ matrix.ownChart }}
+        env:
+          HUB_READER_TOKEN: ${{ steps.hub-reader.outputs.token }}
+        run: node .hub/hub-runner.mjs fetch --hub . --app "$APP" --commit "$COMMIT"
+      - name: Use the Environment's cluster credential (kubeconfig secret)
+        if: ${{ !matrix.roleArn }}
+        env:
+          KUBECONFIG_DATA: ${{ secrets[matrix.credential] }}
+        run: |
+          printf '%s' "$KUBECONFIG_DATA" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      # An AWS role: assumed through OIDC, so its trust can be limited to this GitHub Environment.
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: ${{ matrix.roleArn }}
+        with:
+          role-to-assume: ${{ matrix.roleArn }}
+          aws-region: ${{ matrix.region }}
+      - name: Connect to the cluster
+        if: ${{ matrix.roleArn }}
+        run: |
+          node .hub/hub-runner.mjs connect --hub . --environment "$ENVIRONMENT" --kubeconfig "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      - name: Deploy
+        run: node .hub/hub-runner.mjs deploy --hub . --app "$APP" --commit "$COMMIT" --environment "$ENVIRONMENT"
+
+  uninstall:
+    needs: plan
+    if: ${{ needs.plan.outputs.has-uninstalls == 'true' }}
+    name: Uninstall (${{ matrix.app }} from ${{ matrix.environment }})
+    runs-on: self-hosted
+    # The same GitHub Environment as its deploys, so the same trust and reviewers apply.
+    environment: ${{ matrix.environment }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.uninstalls) }}
+    env:
+      APP: ${{ matrix.app }}
+      NAMESPACE: ${{ matrix.namespace }}
+      ENVIRONMENT: ${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Use the Environment's cluster credential (kubeconfig secret)
+        if: ${{ !matrix.roleArn }}
+        env:
+          KUBECONFIG_DATA: ${{ secrets[matrix.credential] }}
+        run: |
+          printf '%s' "$KUBECONFIG_DATA" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      # An AWS role: assumed through OIDC, so its trust can be limited to this GitHub Environment.
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: ${{ matrix.roleArn }}
+        with:
+          role-to-assume: ${{ matrix.roleArn }}
+          aws-region: ${{ matrix.region }}
+      - name: Connect to the cluster
+        if: ${{ matrix.roleArn }}
+        run: |
+          node .hub/hub-runner.mjs connect --hub . --environment "$ENVIRONMENT" --kubeconfig "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      - name: Uninstall
+        run: node .hub/hub-runner.mjs uninstall --hub . --app "$APP" --namespace "$NAMESPACE"

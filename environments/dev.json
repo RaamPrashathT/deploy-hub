@@ -1,0 +1,17 @@
+{
+  "name": "dev",
+  "source": {
+    "kind": "branches",
+    "mappings": {}
+  },
+  "approval": {
+    "required": false
+  },
+  "cluster": "demo",
+  "namespace": "hub-dev",
+  "credential": {
+    "type": "kubeconfig",
+    "secretName": "KUBECONFIG_DEV"
+  },
+  "releases": {}
+}
